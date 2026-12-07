@@ -1,0 +1,251 @@
+name: Build YTKACE + YTUHD + YouChooseQuality + DEMC
+
+# Ablage im eigenen Fork von itzzace/ytkace unter .github/workflows/build-ytkace-full.yml
+# Ergebnis: eine IPA (Draft-Release) mit YTKACE, YTUHD (+ YTVideoOverlay),
+# YouChooseQuality, DontEatMyContent und YouGroupSettings.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direkter Link zur entschlüsselten YouTube-IPA (empfohlen 21.47.6, iOS 17+)"
+        required: true
+        type: string
+      enable_ytuhd:
+        description: "YTUHD (2K/4K, inkl. YTVideoOverlay)"
+        type: boolean
+        default: true
+      enable_ycq:
+        description: "YouChooseQuality"
+        type: boolean
+        default: true
+      enable_demc:
+        description: "DontEatMyContent"
+        type: boolean
+        default: true
+      display_name:
+        description: "App-Name"
+        default: "YouTube"
+        required: true
+        type: string
+      bundle_id:
+        description: "Bundle ID"
+        default: "com.google.ios.youtube"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LDID_URL: https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
+
+jobs:
+  # ------------------------------------------------------------------ 1) PoomSmart & Co. Tweaks
+  tweaks:
+    name: Zusatz-Tweaks
+    if: ${{ inputs.enable_ytuhd || inputs.enable_ycq || inputs.enable_demc }}
+    runs-on: ubuntu-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libtinfo6 libplist-utils
+
+      - name: Restore Theos
+        id: theos
+        uses: actions/cache/restore@v5
+        with:
+          path: theos/
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Setup Theos
+        if: steps.theos.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: 9bc73406cf80b711ef4d02c15ff1dedc4478a275
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS toolchain + SDK
+        if: steps.theos.outputs.cache-hit != 'true'
+        run: |
+          curl -sL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-$(uname -m).tar.xz | tar -xJf - -C $THEOS/toolchain/
+          test -x $THEOS/toolchain/linux/iphone/bin/clang
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/
+          cd sdks && git sparse-checkout set --no-cone iPhoneOS16.5.sdk && git checkout
+          mv *.sdk $THEOS/sdks && cd .. && rm -rf sdks
+
+      - name: Save Theos
+        if: steps.theos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: theos/
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Headers (YouTubeHeader, PSHeader)
+        run: |
+          cd $THEOS/include
+          rm -rf YouTubeHeader PSHeader YTHeaders
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git
+          cp -r YouTubeHeader YTHeaders   # DontEatMyContent erwartet diesen Pfad
+
+      - name: Build YouGroupSettings
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouGroupSettings.git
+          cd YouGroupSettings && make clean package DEBUG=0 FINALPACKAGE=1
+          mkdir -p ../out && mv packages/*.deb ../out/ygs.deb
+
+      - name: Build YTUHD + YTVideoOverlay
+        if: ${{ inputs.enable_ytuhd }}
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YTVideoOverlay.git
+          git clone --quiet --depth=1 https://github.com/Tonwalter888/YTUHD.git
+          (cd YTVideoOverlay && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../out/ytvo.deb)
+          (cd YTUHD && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../out/ytuhd.deb)
+
+      - name: Build YouChooseQuality
+        if: ${{ inputs.enable_ycq }}
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouChooseQuality.git
+          cd YouChooseQuality && make clean package DEBUG=0 FINALPACKAGE=1
+          mv packages/*.deb ../out/ycq.deb
+
+      - name: Build DontEatMyContent
+        if: ${{ inputs.enable_demc }}
+        run: |
+          git clone --quiet --depth=1 https://github.com/therealFoxster/DontEatMyContent.git
+          cd DontEatMyContent && make clean package DEBUG=0 FINALPACKAGE=1 ADDITIONAL_CFLAGS=-fcommon
+          mv packages/*.deb ../out/demc.deb
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extra-debs
+          path: out/*.deb
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ 2) YTKACE (dieses Repo)
+  ytkace:
+    name: YTKACE deb
+    runs-on: ubuntu-24.04
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+      CI: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cache Theos (roothide)
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.theos
+          key: roothide-theos-${{ runner.os }}-v1
+
+      - name: Setup Theos
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build rootless deb
+        run: |
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless DISABLE_ROOTLESS_COMPAT_WARNING=1
+          cp packages/*.deb ytkace.deb
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ytkace-deb
+          path: ytkace.deb
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ 3) IPA bauen + Release
+  package:
+    name: IPA + Release
+    needs: [tweaks, ytkace]
+    if: ${{ always() && needs.ytkace.result == 'success' && (needs.tweaks.result == 'success' || needs.tweaks.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Hide sensitive inputs
+        uses: levibostian/action-hide-sensitive-inputs@v1
+        with:
+          exclude_inputs: bundle_id,display_name,enable_ytuhd,enable_ycq,enable_demc
+
+      - uses: actions/checkout@v6   # Repack-Skripte + YTKACE.bundle
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ytkace-deb
+
+      - uses: actions/download-artifact@v8
+        if: ${{ needs.tweaks.result == 'success' }}
+        with:
+          name: extra-debs
+          path: extra
+
+      - name: Download and validate IPA
+        run: |
+          wget "${{ inputs.ipa_url }}" --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
+          file_type=$(file --mime-type -b youtube.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Keine gültige IPA. Erkannter Typ: $file_type"
+            exit 1
+          fi
+
+      - name: Install cyan + ldid
+        run: |
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
+          curl -fsSL "$LDID_URL" -o /usr/local/bin/ldid
+          chmod +x /usr/local/bin/ldid
+
+      - name: Inject Zusatz-Tweaks (cyan)
+        run: |
+          debs=$(ls extra/*.deb 2>/dev/null | tr '\n' ' ' || true)
+          if [ -n "$debs" ]; then
+            echo "Injiziere: $debs"
+            cyan -i youtube.ipa -o stage1.ipa -uwe -f $debs -n "${{ inputs.display_name }}" -b "${{ inputs.bundle_id }}"
+          else
+            cyan -i youtube.ipa -o stage1.ipa -uwe -n "${{ inputs.display_name }}" -b "${{ inputs.bundle_id }}"
+          fi
+
+      - name: Inject YTKACE
+        run: |
+          mkdir deb-root
+          dpkg-deb -x ytkace.deb deb-root
+          dylib="$(find deb-root -name 'YTKACE.dylib' | head -n 1)"
+          test -n "$dylib"
+          LDID=/usr/local/bin/ldid bash Scripts/sideload-repack.sh stage1.ipa "$dylib" final.ipa
+
+      - name: Set release names
+        id: names
+        run: |
+          yt_version="$(python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('final.ipa') as z:
+              info = next(n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist'))
+              print(plistlib.loads(z.read(info))['CFBundleShortVersionString'])
+          PY
+          )"
+          ytk_version="$(awk '/^Version:/ {print $2}' control)"
+          file="YTKACE_${ytk_version}_Full_YT${yt_version}.ipa"
+          mv final.ipa "$file"
+          echo "file=$file" >> $GITHUB_OUTPUT
+          echo "tag=ytkace-full-${{ github.run_number }}" >> $GITHUB_OUTPUT
+          echo "title=YTKACE ${ytk_version} Full – YouTube ${yt_version} (#${{ github.run_number }})" >> $GITHUB_OUTPUT
+
+      - name: Upload to GitHub Releases
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ steps.names.outputs.tag }}
+          name: ${{ steps.names.outputs.title }}
+          files: ${{ steps.names.outputs.file }}
+          draft: true
