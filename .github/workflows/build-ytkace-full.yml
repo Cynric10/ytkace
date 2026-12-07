@@ -3,6 +3,14 @@ name: Build YTKACE + YTUHD + YouChooseQuality + DEMC
 # Ablage im eigenen Fork von itzzace/ytkace unter .github/workflows/build-ytkace-full.yml
 # Ergebnis: eine IPA (Draft-Release) mit YTKACE, YTUHD (+ YTVideoOverlay),
 # YouChooseQuality, DontEatMyContent und YouGroupSettings.
+#
+# Privatsphäre (öffentliches Repo):
+# - Die IPA landet NUR als Draft-Release. Drafts sieht nur, wer Schreibrechte hat.
+#   Den Draft nie veröffentlichen ("Publish release"), sonst ist die IPA öffentlich.
+# - Die IPA wird nie als Actions-Artifact hochgeladen (Artifacts in öffentlichen
+#   Repos kann jeder eingeloggte GitHub-User laden). Artifacts gibt es nur für die
+#   Open-Source-.debs zwischen den Jobs.
+# - Der IPA-Link wird im Log maskiert, der Download läuft still (kein Redirect-Link im Log).
 
 on:
   workflow_dispatch:
@@ -175,10 +183,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Hide sensitive inputs
-        uses: levibostian/action-hide-sensitive-inputs@v1
-        with:
-          exclude_inputs: bundle_id,display_name,enable_ytuhd,enable_ycq,enable_demc
+      - name: Mask IPA link in logs
+        run: |
+          # Wert direkt aus dem Event lesen, damit er nirgends im Klartext im Log steht
+          url="$(jq -r '.inputs.ipa_url // empty' "$GITHUB_EVENT_PATH")"
+          if [ -n "$url" ]; then echo "::add-mask::$url"; fi
 
       - uses: actions/checkout@v6   # Repack-Skripte + YTKACE.bundle
 
@@ -193,8 +202,15 @@ jobs:
           path: extra
 
       - name: Download and validate IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          wget "${{ inputs.ipa_url }}" --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
+          # still laden: wget/curl würden sonst den (Redirect-)Download-Link ins öffentliche Log schreiben
+          if ! curl -fsSL --retry 3 --retry-connrefused -o youtube.ipa "$IPA_URL" 2>/dev/null; then
+            echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+            exit 1
+          fi
+          echo "IPA geladen: $(du -h youtube.ipa | cut -f1)"
           file_type=$(file --mime-type -b youtube.ipa)
           if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
             echo "::error::Keine gültige IPA. Erkannter Typ: $file_type"
@@ -242,10 +258,25 @@ jobs:
           echo "tag=ytkace-full-${{ github.run_number }}" >> $GITHUB_OUTPUT
           echo "title=YTKACE ${ytk_version} Full – YouTube ${yt_version} (#${{ github.run_number }})" >> $GITHUB_OUTPUT
 
-      - name: Upload to GitHub Releases
+      - name: Upload as private draft release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.names.outputs.tag }}
           name: ${{ steps.names.outputs.title }}
+          body: "Privater Draft. Nicht veröffentlichen, sonst ist die IPA öffentlich."
           files: ${{ steps.names.outputs.file }}
           draft: true
+
+      - name: Verify release is still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: |
+          # Drafts haben noch kein echtes Tag, daher über die Liste suchen
+          state="$(gh api "repos/${{ github.repository }}/releases?per_page=50" \
+            --jq ".[] | select(.tag_name==\"$TAG\") | .draft" | head -n1)"
+          if [ "$state" != "true" ]; then
+            echo "::error::Release $TAG ist NICHT als Draft angelegt (draft=$state). Sofort löschen!"
+            exit 1
+          fi
+          echo "OK: $TAG ist ein privater Draft."
