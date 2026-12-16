@@ -14,7 +14,8 @@ name: Build YTKACE + YTUHD + YouChooseQuality + DEMC
 #
 # Basis-IPA (Input "ipa"), zwei Varianten:
 # 1) Empfohlen: Tag eines PRIVATEN Draft-Releases in diesem Fork, an dem die
-#    entschlüsselte YouTube-IPA als Asset hängt (z. B. "base-youtube").
+#    entschlüsselte YouTube-IPA als Asset hängt. Angabe per Tag, Release-Titel
+#    oder Dateiname des Assets (z. B. "base-youtube" oder "YTKACE_21.50.4").
 #    Der Workflow holt sie mit dem Repo-Token, es gibt keinen öffentlichen Link.
 # 2) Direkter Download-Link (https://...), wird im Log maskiert.
 
@@ -22,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa:
-        description: "Basis-IPA: Tag eines privaten Draft-Releases im Fork (IPA als Asset) ODER direkter Link (empfohlen YouTube 21.50.4, iOS 17+)"
+        description: "Basis-IPA: Tag, Titel oder Asset-Name eines privaten Draft-Releases im Fork ODER direkter Link (empfohlen YouTube 21.50.4, iOS 17+)"
         required: true
         default: "base-youtube"
         type: string
@@ -222,13 +223,16 @@ jobs:
             fi
           else
             # Privater Draft-Release im Fork: Drafts haben kein echtes Tag, daher über die Liste suchen.
-            asset_id="$(gh api "repos/$REPO/releases?per_page=100" \
-              --jq "[.[] | select(.tag_name==\"$IPA_SRC\") | .assets[] | select(.name|endswith(\".ipa\"))][0].id // empty")"
+            # Treffer über Tag, Release-Titel oder Asset-Dateinamen (Drafts haben oft noch kein Tag)
+            sel="select(.tag_name==\$s or .name==\$s or any(.assets[]; .name==\$s))"
+            gh api "repos/$REPO/releases?per_page=100" > releases.json
+            asset_id="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel | .assets[] | select(.name|endswith(\".ipa\"))][0].id // empty" releases.json)"
             if [ -z "$asset_id" ]; then
-              echo "::error::Kein Release mit Tag '$IPA_SRC' und .ipa-Asset gefunden."
+              echo "::error::Kein Release mit Tag/Titel/Asset '$IPA_SRC' und .ipa-Asset gefunden."
               exit 1
             fi
-            draft="$(gh api "repos/$REPO/releases?per_page=100" --jq "[.[] | select(.tag_name==\"$IPA_SRC\")][0].draft")"
+            draft="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel][0].draft" releases.json)"
+            rm -f releases.json
             if [ "$draft" != "true" ]; then
               echo "::warning::Release '$IPA_SRC' ist KEIN Draft, die Basis-IPA ist damit öffentlich!"
             fi
