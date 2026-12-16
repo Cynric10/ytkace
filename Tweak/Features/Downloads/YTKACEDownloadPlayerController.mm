@@ -559,7 +559,9 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
         [self.player replaceCurrentItemWithPlayerItem:
             [AVPlayerItem playerItemWithURL:URL]];
         [self loadSponsorSegmentsForURL:URL];
-        NSTimeInterval resume = YTKACEStoredResume(URL);
+        // The saved spot still drives the progress bar on the library; this only skips the jump.
+        NSTimeInterval resume = YTKACEFeatureEnabled(@"YTKACE.Preference.Downloads.StartFromBeginning")
+            ? 0.0 : YTKACEStoredResume(URL);
         if (resume > 0.0) {
             [self.player seekToTime:CMTimeMakeWithSeconds(resume, 600)
                     toleranceBefore:kCMTimeZero
@@ -2036,6 +2038,8 @@ static BOOL YTKACECanForceOrientation(void) {
         : [effectClass new];
     if (effect == nil) return;
     UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:effect];
+    // Dark in light mode too, like YouTube's player buttons, so the white icons read.
+    glass.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     glass.userInteractionEnabled = NO;
     glass.clipsToBounds = YES;
     glass.layer.cornerRadius = side * 0.5;

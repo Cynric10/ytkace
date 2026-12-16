@@ -13,8 +13,6 @@
 static NSHashTable<UIView *> *YTKACEReelViews;
 static NSMutableDictionary<NSString *, NSValue *> *YTKACEShortsOriginals;
 static NSMutableSet<NSString *> *YTKACEShortsInstalledHooks;
-static const void *YTKACEShortsTrackAssociation = &YTKACEShortsTrackAssociation;
-static const void *YTKACEShortsFillAssociation = &YTKACEShortsFillAssociation;
 static const void *YTKACEShortsSkipAssociation = &YTKACEShortsSkipAssociation;
 static const void *YTKACEShortsLastTimeAssociation = &YTKACEShortsLastTimeAssociation;
 static const void *YTKACEShortsDownloadAssociation = &YTKACEShortsDownloadAssociation;
@@ -28,8 +26,6 @@ static const void *YTKACEShortsRailTransformAssociation =
 static const void *YTKACEShortsInitialRefreshAssociation =
     &YTKACEShortsInitialRefreshAssociation;
 static NSInteger const YTKACEShortsDownloadTag = 0x59544B44;
-static double YTKACELastShortsTime;
-static double YTKACELastShortsDuration;
 static id YTKACELatestShortsPlayerResponse;
 
 static void YTKACEReelLayout(UIView *receiver, SEL selector);
@@ -76,7 +72,12 @@ static NSArray<NSArray<NSString *> *> *YTKACEShortsRules(void) {
             @[@"YTKACE.Preference.Shorts.CommentsHidden", @"id.reel_comment_button"],
             @[@"YTKACE.Preference.Shorts.LikeHidden", @"id.reel_like_button"],
             @[@"YTKACE.Preference.Shorts.SaveHidden"],
-            @[@"YTKACE.Preference.Shorts.AskHidden"]
+            @[@"YTKACE.Preference.Shorts.AskHidden"],
+            @[@"YTKACE.Preference.Shorts.MoreHidden", @"id.reel_more_button"],
+            @[@"YTKACE.Preference.Shorts.SubscribeHidden", @"eml.compact_subscribe_button"],
+            @[@"YTKACE.Preference.Shorts.TitleHidden", @"eml.shorts-video-title-new"],
+            @[@"YTKACE.Preference.Shorts.ChannelHidden"],
+            @[@"YTKACE.Preference.Shorts.LinksHidden"]
         ];
     });
     return rules;
@@ -163,6 +164,13 @@ static BOOL YTKACEShortsIsAskButton(NSString *identifier) {
         ([identifier containsString:@"ask"] || [identifier containsString:@"chat"]);
 }
 
+static BOOL YTKACEHasChildWithIdentifier(UIView *view, NSString *identifier) {
+    for (UIView *child in view.subviews) {
+        if ([child.accessibilityIdentifier isEqualToString:identifier]) return YES;
+    }
+    return NO;
+}
+
 static BOOL YTKACEShortsActionHidden(UIView *view,
                                      UIView *root,
                                      const YTKACERailMetrics *metrics) {
@@ -171,6 +179,16 @@ static BOOL YTKACEShortsActionHidden(UIView *view,
         return NO;
     }
     NSString *identifier = view.accessibilityIdentifier.lowercaseString ?: @"";
+    // Groups without an id of their own: the channel (avatar and name) and
+    // the row of links under the title.
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.ChannelHidden") &&
+        view.accessibilityIdentifier.length == 0 && YTKACEHasChildWithIdentifier(view, @"decorated-avatar-id")) {
+        return YES;
+    }
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.LinksHidden") &&
+        view.accessibilityIdentifier.length == 0 && YTKACEHasChildWithIdentifier(view, @"id.reel_multi_format_link")) {
+        return YES;
+    }
     BOOL actionable = [view isKindOfClass:UIControl.class] ||
         view.accessibilityIdentifier.length != 0 ||
         view.accessibilityLabel.length != 0;
@@ -345,10 +363,43 @@ static UIView *YTKACECurrentShortsPlaybackOverlay(UIView *root) {
     return nil;
 }
 
+// The rail of one Short: its playback overlay, or the root if none is found.
+static UIView *YTKACEShortsRailGroup(UIView *action, UIView *root) {
+    return YTKACEShortsPlaybackOverlay(action, root) ?: root;
+}
+
+static void YTKACECollectRailWalk(UIView *view,
+                                  UIView *root,
+                                  const YTKACERailMetrics *metrics,
+                                  NSMutableArray<UIView *> *views) {
+    if (view.tag != YTKACEShortsDownloadTag &&
+        YTKACEIsShortsActionView(view, root, metrics) &&
+        // ⋯ sits above the rail, not in it, so closing gaps must not move it.
+        ![view.accessibilityIdentifier.lowercaseString containsString:@"more"]) {
+        // Judge "on screen" against the Short's own overlay, not the view being
+        // laid out. Several layout passes run with different roots; checking
+        // against a short root dropped the lower buttons and the passes
+        // disagreed, landing Like on the download button.
+        UIView *group = YTKACEShortsRailGroup(view, root);
+        CGRect frame = [view convertRect:view.bounds toView:group];
+        if (CGRectGetWidth(frame) > 20.0 && CGRectGetHeight(frame) > 20.0 &&
+            CGRectGetMidX(frame) > CGRectGetWidth(group.bounds) * 0.55 &&
+            CGRectGetMidY(frame) >= 0.0 &&
+            CGRectGetMidY(frame) <= CGRectGetHeight(group.bounds)) {
+            [views addObject:view];
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        YTKACECollectRailWalk(subview, root, metrics, views);
+    }
+}
+
 static void YTKACECompactShortsRail(UIView *root) {
     if (!YTKACEAnyShortsActionHidden()) return;
     NSMutableArray<UIView *> *actions = [NSMutableArray array];
-    YTKACECollectShortsActions(root, root, YES, actions);
+    YTKACERailMetrics metrics = {0.0, 0.0, 0.0, NO};
+    YTKACECollectRailMetrics(root, root, &metrics);
+    YTKACECollectRailWalk(root, root, &metrics, actions);
     for (UIView *action in actions) {
         NSValue *baselineValue = objc_getAssociatedObject(
             action, YTKACEShortsRailTransformAssociation);
@@ -366,10 +417,12 @@ static void YTKACECompactShortsRail(UIView *root) {
             action, YTKACEShortsRailTransformAssociation);
         CGFloat offset = 0.0;
         if (!action.hidden) {
+            UIView *group = YTKACEShortsRailGroup(action, root);
             CGFloat actionY = CGRectGetMinY(
                 [action convertRect:action.bounds toView:root]);
             for (UIView *candidate in actions) {
                 if (!candidate.hidden) continue;
+                if (YTKACEShortsRailGroup(candidate, root) != group) continue;
                 CGFloat hiddenY = CGRectGetMinY(
                     [candidate convertRect:candidate.bounds toView:root]);
                 if (hiddenY > actionY) {
@@ -448,6 +501,27 @@ static void YTKACEPositionShortsDownload(UIView *host,
     }
     top = MAX(host.safeAreaInsets.top + 52.0, top);
     download.frame = CGRectMake(round(centerX - 18.0), round(top), 36.0, 36.0);
+    if (action != nil) {
+        // Switching tabs resizes the Shorts container, and YouTube moves the
+        // rail after this layout pass without running it again, which left
+        // Download where Like used to be. Place it again once things settle.
+        __weak UIView *weakHost = host;
+        __weak UIView *weakAction = action;
+        __weak UIButton *weakDownload = download;
+        for (NSNumber *delay in @[@0.05, @0.4]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIView *h = weakHost;
+                UIView *a = weakAction;
+                UIButton *d = weakDownload;
+                if (h == nil || a == nil || d == nil || d.superview != h || a.window == nil) return;
+                CGRect frame = [a convertRect:a.bounds toView:h];
+                CGFloat settledTop = MAX(h.safeAreaInsets.top + 52.0, CGRectGetMinY(frame) - 48.0);
+                CGRect settled = CGRectMake(round(CGRectGetMidX(frame) - 18.0), round(settledTop), 36.0, 36.0);
+                if (!CGRectEqualToRect(settled, d.frame)) d.frame = settled;
+            });
+        }
+    }
     download.autoresizingMask =
         UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
 }
@@ -685,30 +759,6 @@ static BOOL YTKACEAdvanceShort(id controller, id sender) {
     return NO;
 }
 
-static void YTKACEUpdateShortsProgress(void) {
-    BOOL enabled = YTKACEFeatureEnabled(@"shortsProgress");
-    CGFloat ratio = YTKACELastShortsDuration > 0.0
-        ? (CGFloat)MIN(1.0, MAX(0.0, YTKACELastShortsTime / YTKACELastShortsDuration))
-        : 0.0;
-    for (UIView *view in YTKACEReelViews.allObjects) {
-        CALayer *track = objc_getAssociatedObject(view, YTKACEShortsTrackAssociation);
-        CALayer *fill = objc_getAssociatedObject(view, YTKACEShortsFillAssociation);
-        track.hidden = !enabled;
-        fill.hidden = !enabled;
-        if (enabled) {
-            CGFloat height = 3.0;
-            track.frame = CGRectMake(0.0,
-                                     MAX(0.0, CGRectGetHeight(view.bounds) - height),
-                                     CGRectGetWidth(view.bounds),
-                                     height);
-            fill.frame = CGRectMake(0.0, 0.0,
-                                    CGRectGetWidth(track.bounds) * ratio,
-                                    height);
-            YTKACEStyleProgressLayer(fill, CGRectGetWidth(track.bounds));
-        }
-    }
-}
-
 @interface YTKACEShortsPinchTarget : NSObject <UIGestureRecognizerDelegate>
 @end
 
@@ -785,16 +835,140 @@ static UIView *YTKACEShortsTopBar(UIView *view, NSUInteger depth) {
 }
 
 static NSString *YTKACEShortsTopBarHideKey(UIView *icon) {
-    NSString *name = YTKACEElementIconName(icon).lastPathComponent.lowercaseString;
-    if ([name hasPrefix:@"bubble_stack"]) return @"YTKACE.Preference.Navigation.MessagesHidden";
-    if ([name containsString:@"search"]) return @"YTKACE.Preference.Navigation.SearchHidden";
+    // The icon's name is on whichever node loaded the image, so look
+    // through the whole slot.
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:icon];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view.accessibilityIdentifier isEqualToString:@"id.reel_more_button"]) return @"YTKACE.Preference.Shorts.MoreHidden";
+        NSString *name = YTKACEElementIconName(view).lastPathComponent.lowercaseString;
+        if ([name hasPrefix:@"bubble_stack"]) return @"YTKACE.Preference.Navigation.MessagesHidden";
+        if ([name containsString:@"search"]) return @"YTKACE.Preference.Navigation.SearchHidden";
+        [stack addObjectsFromArray:view.subviews];
+    }
     return nil;
+}
+
+static NSInteger const YTKACEShortsSpeedTag = 0x59544B53;
+static NSString *const YTKACEShortsSpeedButtonKey = @"YTKACE.Preference.Shorts.SpeedButton";
+
+@interface YTKACEShortsSpeedTarget : NSObject
++ (instancetype)sharedTarget;
+- (void)speedTapped:(UIButton *)sender;
+@end
+
+@implementation YTKACEShortsSpeedTarget
++ (instancetype)sharedTarget {
+    static YTKACEShortsSpeedTarget *target;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ target = [YTKACEShortsSpeedTarget new]; });
+    return target;
+}
+
+- (void)speedTapped:(UIButton *)sender {
+    YTKACEOpenShortsSpeedSheet(sender);
+}
+@end
+
+// Speed button left of the top bar icons, opening the same speed sheet as
+// the menu.
+static void YTKACEPlaceShortsSpeedButton(UIView *bar, NSArray<UIView *> *icons, NSSet<UIView *> *removed) {
+    UIButton *button = nil;
+    for (UIView *child in bar.subviews) {
+        if (child.tag == YTKACEShortsSpeedTag && [child isKindOfClass:UIButton.class]) button = (UIButton *)child;
+    }
+    NSMutableArray<UIView *> *visible = [NSMutableArray array];
+    for (UIView *icon in icons) {
+        if (![removed containsObject:icon] && !icon.hidden) [visible addObject:icon];
+    }
+    if (!YTKACEFeatureEnabled(YTKACEShortsSpeedButtonKey) || visible.count == 0) {
+        button.hidden = YES;
+        return;
+    }
+    if (button == nil) {
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tag = YTKACEShortsSpeedTag;
+        button.accessibilityLabel = YTKACELocalized(@"Playback Speed");
+        button.tintColor = UIColor.whiteColor;
+        UIImage *image = [UIImage systemImageNamed:@"gauge.with.dots.needle.67percent"] ?:
+            [UIImage systemImageNamed:@"speedometer"];
+        [button setImage:image forState:UIControlStateNormal];
+        [button setPreferredSymbolConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:20.0 weight:UIImageSymbolWeightMedium]
+                                forImageInState:UIControlStateNormal];
+        button.layer.shadowColor = UIColor.blackColor.CGColor;
+        button.layer.shadowOpacity = 0.4;
+        button.layer.shadowRadius = 3.0;
+        button.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+        [button addTarget:YTKACEShortsSpeedTarget.sharedTarget action:@selector(speedTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:button];
+    }
+    UIView *first = visible.firstObject;
+    CGFloat spacing = visible.count >= 2
+        ? (CGRectGetMidX(visible[1].frame) - CGRectGetMidX(first.frame)) : CGRectGetWidth(first.bounds) + 8.0;
+    if (spacing < CGRectGetWidth(first.bounds)) spacing = CGRectGetWidth(first.bounds) + 8.0;
+    CGRect frame = first.frame;
+    frame = CGRectOffset(frame, first.transform.tx - spacing, 0.0);
+    button.hidden = frame.origin.x < 0.0;
+    button.frame = frame;
+    [bar bringSubviewToFront:button];
+}
+
+static NSString *const YTKACEShortsTopTitleKey = @"YTKACE.Preference.Shorts.TopTitleHidden";
+static NSString *const YTKACEShortsTopAskKey = @"YTKACE.Preference.Shorts.TopAskHidden";
+static NSString *const YTKACEShortsTopMuteKey = @"YTKACE.Preference.Shorts.TopMuteHidden";
+
+// Every piece of the Shorts top bar with its icon name and label, once per new layout.
+static void YTKACELogShortsTopBar(UIView *bar) {
+    YTKACEEnsureElementIconNames();
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (UIView *child in bar.subviews) {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:child];
+        while (stack.count && names.count < 12) {
+            UIView *view = stack.lastObject;
+            [stack removeLastObject];
+            NSString *name = YTKACEElementIconName(view).lastPathComponent;
+            if (name.length) [names addObject:name];
+            if (view.accessibilityIdentifier.length) [names addObject:[@"id:" stringByAppendingString:view.accessibilityIdentifier]];
+            if (view.accessibilityLabel.length) [names addObject:[@"label:" stringByAppendingString:view.accessibilityLabel]];
+            if ([view respondsToSelector:@selector(elementRenderer)]) {
+                id renderer = ((id (*)(id, SEL))objc_msgSend)(view, @selector(elementRenderer));
+                NSData *data = [renderer respondsToSelector:@selector(data)]
+                    ? ((NSData *(*)(id, SEL))objc_msgSend)(renderer, @selector(data)) : nil;
+                // Readable runs of 6+ characters in the element's data.
+                NSMutableArray<NSString *> *runs = [NSMutableArray array];
+                const uint8_t *bytes = (const uint8_t *)data.bytes;
+                NSUInteger start = 0;
+                for (NSUInteger i = 0; i <= data.length && runs.count < 12; i++) {
+                    BOOL printable = i < data.length && bytes[i] >= 0x20 && bytes[i] < 0x7f;
+                    if (printable) continue;
+                    if (i - start >= 6) [runs addObject:[[NSString alloc] initWithBytes:bytes + start length:MIN(i - start, 40) encoding:NSASCIIStringEncoding] ?: @""];
+                    start = i + 1;
+                }
+                if (runs.count) [names addObject:[NSString stringWithFormat:@"data:{%@}", [runs componentsJoinedByString:@";"]]];
+            }
+            [stack addObjectsFromArray:view.subviews];
+        }
+        [parts addObject:[NSString stringWithFormat:@"%@ %.0f,%.0f %.0fx%.0f [%@]", NSStringFromClass(child.class),
+            child.frame.origin.x, child.frame.origin.y, child.bounds.size.width, child.bounds.size.height,
+            [names componentsJoinedByString:@" "]]];
+    }
+    static NSString *last;
+    NSString *line = [parts componentsJoinedByString:@" | "];
+    if ([line isEqualToString:last]) return;
+    last = line;
+    YTKACEDebugLog(@"shorts-top", @"%@", line);
 }
 
 extern "C" void YTKACEApplyShortsTopBarView(UIView *bar) {
     if (bar == nil) return;
+    YTKACELogShortsTopBar(bar);
     NSMutableArray<UIView *> *icons = [NSMutableArray array];
     for (UIView *child in bar.subviews) {
+        if (child.tag == YTKACEShortsSpeedTag) continue;
         CGSize size = child.bounds.size;
         if (size.width > 0.0 && size.width <= 48.0 && size.height <= 48.0) [icons addObject:child];
     }
@@ -802,10 +976,45 @@ extern "C" void YTKACEApplyShortsTopBarView(UIView *bar) {
         return a.center.x < b.center.x ? NSOrderedAscending
             : (a.center.x > b.center.x ? NSOrderedDescending : NSOrderedSame);
     }];
-    NSMutableSet<UIView *> *removed = [NSMutableSet set];
+    NSMutableArray *keys = [NSMutableArray array];
+    NSUInteger more = NSNotFound;
     for (UIView *icon in icons) {
         NSString *key = YTKACEShortsTopBarHideKey(icon);
-        if (key == nil) continue;
+        if ([key isEqualToString:@"YTKACE.Preference.Shorts.MoreHidden"]) more = keys.count;
+        [keys addObject:key ?: @""];
+    }
+    // The "Shorts ▾" title: the wide piece at the far left with no id. It and Mute only show
+    // while a Short is paused, so it also tells the two states apart.
+    UIView *title = nil;
+    for (UIView *child in bar.subviews) {
+        if (child.tag == YTKACEShortsSpeedTag || child.accessibilityIdentifier.length != 0) continue;
+        if (CGRectGetWidth(child.bounds) > 48.0 && CGRectGetMinX(child.frame) < 40.0) title = child;
+    }
+    if (title != nil) YTKACESetShortsHidden(title, YTKACEFeatureEnabled(YTKACEShortsTopTitleKey));
+    // Icons whose name wasn't caught go by place. YouTube's order is Mute (paused only), Ask (✦),
+    // Messages, Search, ⋯: search is just left of ⋯ and messages left of that. Further left,
+    // paused: Mute then Ask; playing: only Ask.
+    if (more != NSNotFound) {
+        NSMutableArray<NSNumber *> *further = [NSMutableArray array];
+        for (NSUInteger i = 0; i < more; i++) {
+            if ([keys[i] length] != 0) continue;
+            NSUInteger fromMore = more - i;
+            if (fromMore == 1) keys[i] = @"YTKACE.Preference.Navigation.SearchHidden";
+            else if (fromMore == 2) keys[i] = @"YTKACE.Preference.Navigation.MessagesHidden";
+            else [further addObject:@(i)];
+        }
+        if (title != nil) {
+            if (further.count >= 1) keys[further[0].unsignedIntegerValue] = YTKACEShortsTopMuteKey;
+            if (further.count >= 2) keys[further[1].unsignedIntegerValue] = YTKACEShortsTopAskKey;
+        } else if (further.count >= 1) {
+            keys[further.lastObject.unsignedIntegerValue] = YTKACEShortsTopAskKey;
+        }
+    }
+    NSMutableSet<UIView *> *removed = [NSMutableSet set];
+    for (NSUInteger index = 0; index < icons.count; index++) {
+        UIView *icon = icons[index];
+        NSString *key = keys[index];
+        if (key.length == 0) continue;
         BOOL hidden = YTKACEFeatureEnabled(key);
         YTKACESetShortsHidden(icon, hidden);
         if (hidden) [removed addObject:icon];
@@ -815,13 +1024,16 @@ extern "C" void YTKACEApplyShortsTopBarView(UIView *bar) {
     for (NSInteger i = (NSInteger)icons.count - 1; i >= 0; i--) {
         UIView *icon = icons[(NSUInteger)i];
         BOOL gone = [removed containsObject:icon];
-        if (gone && (NSUInteger)i + 1 < icons.count) {
-            shift += icons[(NSUInteger)i + 1].center.x - icon.center.x;
+        if (gone) {
+            shift += (NSUInteger)i + 1 < icons.count
+                ? icons[(NSUInteger)i + 1].center.x - icon.center.x
+                : CGRectGetWidth(icon.bounds);
         }
         icon.transform = gone || shift == 0.0
             ? CGAffineTransformIdentity
             : CGAffineTransformMakeTranslation(shift, 0.0);
     }
+    YTKACEPlaceShortsSpeedButton(bar, icons, removed);
 }
 
 // The buttons are often added after this layout, so the display view
@@ -912,26 +1124,17 @@ static void YTKACEPrepareNewShortsContainer(UIView *receiver) {
     }
 }
 
+// The progress bar under a Short.
+static IMP OriginalShortsScrubberLayout;
+
+static void YTKACEShortsScrubberLayout(UIView *receiver, SEL selector) {
+    ((void (*)(id, SEL))OriginalShortsScrubberLayout)(receiver, selector);
+    YTKACESetShortsHidden(receiver, YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.ProgressHidden"));
+}
+
 static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
     [YTKACEReelViews addObject:receiver];
     YTKACEPrepareNewShortsContainer(receiver);
-    CALayer *track = objc_getAssociatedObject(receiver, YTKACEShortsTrackAssociation);
-    CALayer *fill = objc_getAssociatedObject(receiver, YTKACEShortsFillAssociation);
-    if (track == nil) {
-        track = [CALayer layer];
-        track.backgroundColor = [UIColor colorWithWhite:0.45 alpha:0.55].CGColor;
-        track.zPosition = 10000.0;
-        fill = [CALayer layer];
-        fill.backgroundColor = UIColor.redColor.CGColor;
-        objc_setAssociatedObject(receiver, YTKACEShortsFillAssociation,
-                                 fill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [track addSublayer:fill];
-        [receiver.layer addSublayer:track];
-        objc_setAssociatedObject(receiver, YTKACEShortsTrackAssociation,
-                                 track, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(receiver, YTKACEShortsFillAssociation,
-                                 fill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
     if (showDownload) {
         YTKACEApplyShortsActionVisibility(receiver);
         YTKACECompactShortsRail(receiver);
@@ -1046,7 +1249,6 @@ static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
             YTKACELatestShortsPlayerResponse = response;
         }
     }
-    YTKACEUpdateShortsProgress();
 }
 
 static void YTKACEReelLayout(UIView *receiver, SEL selector) {
@@ -1194,18 +1396,22 @@ static void YTKACEShortsTimeChanged(NSNotification *notification) {
         @"currentVideoDuration",
         @"totalMediaTime"
     ]);
-    YTKACELastShortsTime = time;
-    YTKACELastShortsDuration = duration;
-    YTKACEUpdateShortsProgress();
 
     if (YTKACEShortsLimitReached()) {
         return;
     }
     if (!YTKACEFeatureEnabled(@"autoSkipShorts") && YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.LoopDisabled") &&
         duration > 1.0) {
-        if (time < duration * 0.5) {
+        const double previous =
+            [objc_getAssociatedObject(shorts, YTKACEShortsLastTimeAssociation) doubleValue];
+        objc_setAssociatedObject(shorts, YTKACEShortsLastTimeAssociation, @(time),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // The end, or the jump back to the start if the time updates missed it.
+        const BOOL ended = time >= duration - 0.3 ||
+            (previous >= duration - 1.0 && time < 1.0);
+        if (!ended && time < duration * 0.5) {
             objc_setAssociatedObject(shorts, YTKACEShortsLoopAssociation, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        } else if (time >= duration - 0.3 &&
+        } else if (ended &&
                    ![objc_getAssociatedObject(shorts, YTKACEShortsLoopAssociation) boolValue]) {
             objc_setAssociatedObject(shorts, YTKACEShortsLoopAssociation, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             SEL pause = NSSelectorFromString(@"pause");
@@ -1300,6 +1506,8 @@ void YTKACEInstallShortsHooks(void) {
     ]) {
         YTKACEInstallShortsLayout(className, (IMP)YTKACEReelLayout);
     }
+    YTKACEInstallInstanceHook(@"YTReelScrubberHostView", @"layoutSubviews",
+                              (IMP)YTKACEShortsScrubberLayout, &OriginalShortsScrubberLayout);
     YTKACEInstallInstanceHook(@"YTReelElementAsyncComponentView", @"layoutSubviews",
                               (IMP)YTKACEReelElementLayout, &OriginalReelElementLayout);
     YTKACEInstallInstanceHook(@"YTReelElementComponentView", @"updateElementRenderer:withParentResponder:",
