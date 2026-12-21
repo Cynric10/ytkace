@@ -1407,8 +1407,15 @@ static BOOL YTKACEOrderFullscreenPill(id pill, NSArray *slots, NSArray<NSString 
         }
         if (item != nil && ![sequence containsObject:item]) [sequence addObject:item];
     }
+    // YouTube buttons the saved order doesn't name (e.g. live chat replay) go just before ⋯,
+    // which YouTube always keeps last, instead of after it.
+    NSUInteger overflowIndex = slots.count == keys.count ? [keys indexOfObject:@"Overflow"] : NSNotFound;
+    id overflowSlot = overflowIndex != NSNotFound ? slots[overflowIndex] : nil;
     for (id slot in slots) {
-        if (![sequence containsObject:slot]) [sequence addObject:slot];
+        if ([sequence containsObject:slot]) continue;
+        NSUInteger at = overflowSlot != nil ? [sequence indexOfObject:overflowSlot] : NSNotFound;
+        if (at != NSNotFound) [sequence insertObject:slot atIndex:at];
+        else [sequence addObject:slot];
     }
     for (NSDictionary *group in YTKACEFullscreenGroups) {
         NSString *identifier = group[@"id"];
@@ -1519,7 +1526,7 @@ static void YTKACEApplyFullscreenBar(UIView *bar) {
     // the order it listed them; that also works when Dislike isn't there.
     NSMutableArray<NSString *> *elementNames = [NSMutableArray array];
     for (NSString *name in YTKACEFullscreenBarNames() ?: @[]) {
-        if (![@[@"Like", @"Dislike", @"Save", @"Share"] containsObject:name]) {
+        if (![@[@"Like", @"Dislike", @"Save", @"Share", @"LiveChat"] containsObject:name]) {
             [elementNames addObject:[name isEqualToString:@"?"] ? @"" : name];
         }
     }
@@ -1541,6 +1548,7 @@ static void YTKACEApplyFullscreenBar(UIView *bar) {
             else if ([identifier isEqualToString:@"id.video.dislike.button"]) key = @"Dislike";
             else if ([identifier isEqualToString:@"id.video.add_to.button"]) key = @"Save";
             else if ([identifier isEqualToString:@"id.video.share.button"]) key = @"Share";
+            else if ([identifier isEqualToString:@"id.player.chat.toggle.button"]) key = @"LiveChat";
             else if ([identifier isEqualToString:@"id.elements.button"]) {
                 key = elementIndex < elementNames.count ? elementNames[elementIndex]
                     : (afterDislike ? @"Comments" : (index == last ? @"Overflow" : @"Ask"));
@@ -1563,11 +1571,51 @@ static void YTKACEApplyFullscreenBar(UIView *bar) {
     if (changed) YTKACEFullscreenRelayout(root);
 }
 
+// Fullscreen's More videos cards wait below the screen until you swipe them up. For some
+// accounts YouTube rests them a little higher, so their top peeks over the fullscreen button
+// bar and covers its buttons. A peek of up to 40pt is pushed down below the bar; the push
+// eases off over the next 40pt of a swipe, and cards pulled up further aren't touched.
+// Only the contents move (sublayerTransform): YouTube's swipe reads the cards view's frame.
+static __weak UIView *YTKACELiveFullscreenBar;
+static IMP OriginalRelatedVideosLayout;
+static const CGFloat YTKACECardsPeekLimit = 40.0;
+
+static void YTKACEKeepCardsBelowBar(UIView *related) {
+    UIView *cards = related.subviews.firstObject;
+    UIWindow *window = related.window;
+    if (cards == nil || window == nil) return;
+    UIView *bar = YTKACELiveFullscreenBar;
+    CGFloat push = 0.0;
+    if (bar.window == window && !bar.hidden) {
+        // The cards' place as YouTube set it, without our push.
+        CGRect laid = CGRectMake(cards.center.x - cards.bounds.size.width * 0.5,
+                                 cards.center.y - cards.bounds.size.height * 0.5,
+                                 cards.bounds.size.width, cards.bounds.size.height);
+        CGFloat top = CGRectGetMinY([cards.superview convertRect:laid toView:nil]);
+        CGFloat barBottom = MIN(CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]), CGRectGetHeight(window.bounds));
+        // Covering the bar by up to the limit: pushed fully; up to twice that: easing off.
+        push = MAX(0.0, MIN(YTKACECardsPeekLimit, top - (barBottom - 2.0 * YTKACECardsPeekLimit)));
+        if (top >= barBottom) push = 0.0;
+    }
+    CATransform3D shift = push > 0.0 ? CATransform3DMakeTranslation(0.0, push, 0.0) : CATransform3DIdentity;
+    if (CATransform3DEqualToTransform(cards.layer.sublayerTransform, shift)) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    cards.layer.sublayerTransform = shift;
+    [CATransaction commit];
+}
+
+static void YTKACERelatedVideosLayout(UIView *receiver, SEL selector) {
+    ((void (*)(id, SEL))OriginalRelatedVideosLayout)(receiver, selector);
+    YTKACEKeepCardsBelowBar(receiver);
+}
+
 static void YTKACEFullscreenActionsLayout(UIView *receiver, SEL selector) {
     if (OriginalFullscreenActionsLayout != NULL) {
         ((void (*)(id, SEL))OriginalFullscreenActionsLayout)(receiver, selector);
     }
     YTKACEApplyHidden(receiver, YTKACEFullscreenActionsKey);
+    YTKACELiveFullscreenBar = receiver;
     if (!receiver.hidden) {
         YTKACEApplyFullscreenBar(receiver);
         YTKACEFullscreenBarDidLayout(receiver);
@@ -1624,6 +1672,8 @@ void YTKACEInstallOverlayVisibilityHooks(void) {
     YTKACEInstallInstanceHook(@"YTFullscreenActionsView", @"layoutSubviews",
                               (IMP)YTKACEFullscreenActionsLayout,
                               &OriginalFullscreenActionsLayout);
+    YTKACEInstallInstanceHook(@"YTRelatedVideosView", @"layoutSubviews",
+                              (IMP)YTKACERelatedVideosLayout, &OriginalRelatedVideosLayout);
     YTKACEInstallInstanceHook(@"YTFullscreenEngagementActionBarView",
                               @"layoutSubviews",
                               (IMP)YTKACEFullscreenEngagementLayout,

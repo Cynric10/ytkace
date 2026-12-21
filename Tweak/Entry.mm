@@ -1,3 +1,6 @@
+#import "Features/Experiments/ExperimentFlags.h"
+#import "Features/Interface/OpenLink.h"
+void YTKACEInstallPlayerExtrasHooks(void);
 #import "YTKACE.h"
 #import "Features/Downloads/SABRDownloader.h"
 #import "Features/Downloads/DownloadLog.h"
@@ -21,6 +24,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallSponsorBlockHooks();
     YTKACEInstallDeArrow();
     YTKACEInstallOLEDHooks();
+    YTKACEInstallLowContrastHooks();
     YTKACEInstallStartupHooks();
     YTKACEInstallFontHooks();
     YTKACEInstallCommentGIFHooks();
@@ -57,6 +61,8 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallProgressBarHooks();
     YTKACEInstallStreamingHooks();
     YTKACEInstallHLSPlaybackHooks();
+    YTKACEInstallTVPlaybackHooks();
+    YTKACEInstallUpdateCheck();
     YTKACEInstallShortsHooks();
     YTKACEInstallShortsFeedFilterHooks();
     YTKACEInstallTabBarHooks();
@@ -77,6 +83,10 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallReturnDislikeHooks();
     YTKACEInstallSettingsEntryHooks();
     YTKACEInstallNativeSettingsHooks();
+    YTKACEInstallPlayerExtrasHooks();
+    YTKACEWatchCopiedLinks();
+    // Last, so it can tell which flags YTKACE already hooks.
+    YTKACEInstallExperimentHooks();
 }
 
 __attribute__((constructor))

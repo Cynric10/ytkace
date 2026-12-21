@@ -5,13 +5,32 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import "DuoKit.h"
 
 // In landscape fullscreen, YouTube sizes the video to the whole screen, so a
 // wide video (about 2:1 and up) runs under the notch or Dynamic Island. This
-// narrows the video view to the safe area while it would be covered. Zooming
-// to fill still fills the whole screen.
+// narrows the video view to the safe area while it would be covered. On the
+// iPhone Duo's outer screen the camera is inside the picture instead, and the
+// video moves clear of it. Zooming to fill still fills the whole screen.
 
 static NSString *const YTKACENotchSafeKey = @"YTKACE.Preference.Player.NotchSafeVideo";
+
+// iPhone Duo: on the outer screen the camera sits inside a fullscreen picture,
+// whatever the video's shape (measured in landscape: 37 x 37 pt, 29 pt from
+// two edges of a 678 x 466 player). With this on, a picture the camera would
+// cover moves clear of it, and shrinks only when moving is not enough. The
+// inner screen's camera is under the display, so nothing changes there: this
+// acts only where UIKit reports the camera over the player.
+static NSString *const YTKACECameraHoleKey = @"YTKACE.Preference.Player.DuoAvoidCameraHole";
+
+static BOOL YTKACEAvoidsCameraHole(void) {
+    return DUOIsDuo() && YTKACEFeatureEnabled(YTKACECameraHoleKey);
+}
+
+// Whether either setting that moves the video is on.
+static BOOL YTKACEFitsVideo(void) {
+    return YTKACEFeatureEnabled(YTKACENotchSafeKey) || YTKACEAvoidsCameraHole();
+}
 
 // The safe area is wider than the notch itself; this much of it is still
 // clear of the Dynamic Island, so the video can use it.
@@ -56,29 +75,138 @@ static UIView *YTKACEPlayerForVideo(UIView *video) {
     return nil;
 }
 
+// UIKit's occlusion regions over `view` (iOS 27.1, reached by name), or
+// nothing where the API isn't there.
+static NSArray *YTKACEOcclusionRegions(UIView *view) {
+    Class kindClass = NSClassFromString(@"UIViewReservedRegionKind");
+    SEL kindSelector = NSSelectorFromString(@"occlusionRegionKind");
+    SEL regionsSelector = NSSelectorFromString(@"reservedRegionsOfKind:");
+    if (view == nil || ![kindClass respondsToSelector:kindSelector] || ![view respondsToSelector:regionsSelector]) {
+        return @[];
+    }
+    id kind = ((id (*)(id, SEL))objc_msgSend)(kindClass, kindSelector);
+    id regions = ((id (*)(id, SEL, id))objc_msgSend)(view, regionsSelector, kind);
+    return [regions isKindOfClass:NSArray.class] ? regions : @[];
+}
+
+// The camera's rectangle in `view`'s coordinates, or CGRectNull. Each region
+// reports a padded frame plus margins; taking the margins off leaves the cut-out
+// itself. Fullscreen hides the status items, so of the regions over the
+// player the camera is the tightest one.
+static CGRect YTKACECameraHole(UIView *view) {
+    SEL marginsSelector = NSSelectorFromString(@"margins");
+    CGRect camera = CGRectNull;
+    CGFloat cameraArea = CGFLOAT_MAX;
+    for (id region in YTKACEOcclusionRegions(view)) {
+        if (![region respondsToSelector:@selector(frame)]) continue;
+        CGRect cutout = ((CGRect (*)(id, SEL))objc_msgSend)(region, @selector(frame));
+        if ([region respondsToSelector:marginsSelector]) {
+            UIEdgeInsets margins = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(region, marginsSelector);
+            CGRect inner = UIEdgeInsetsInsetRect(cutout, margins);
+            if (!CGRectIsEmpty(inner)) cutout = inner;
+        }
+        if (CGRectIsEmpty(cutout) || !CGRectIntersectsRect(cutout, view.bounds)) continue;
+        CGFloat area = CGRectGetWidth(cutout) * CGRectGetHeight(cutout);
+        if (area < cameraArea) {
+            camera = cutout;
+            cameraArea = area;
+        }
+    }
+    return camera;
+}
+
+// Slides a picture of `size` from the middle of `bounds` just far enough to
+// clear `hole`, along one axis, taking the shortest slide that stays on
+// screen. NO when no slide works at this size.
+static BOOL YTKACESlideClear(CGRect bounds, CGRect hole, CGSize size, CGRect *result) {
+    CGRect middle = CGRectMake(CGRectGetMidX(bounds) - size.width / 2.0,
+                               CGRectGetMidY(bounds) - size.height / 2.0, size.width, size.height);
+    const CGFloat slides[4][2] = {
+        {CGRectGetMaxX(hole) - CGRectGetMinX(middle), 0.0},
+        {CGRectGetMinX(hole) - CGRectGetMaxX(middle), 0.0},
+        {0.0, CGRectGetMaxY(hole) - CGRectGetMinY(middle)},
+        {0.0, CGRectGetMinY(hole) - CGRectGetMaxY(middle)},
+    };
+    CGFloat shortest = CGFLOAT_MAX;
+    BOOL found = NO;
+    for (int index = 0; index < 4; index++) {
+        CGRect moved = CGRectOffset(middle, slides[index][0], slides[index][1]);
+        CGFloat distance = fabs(slides[index][0]) + fabs(slides[index][1]);
+        if (distance >= shortest || CGRectIntersectsRect(moved, hole)) continue;
+        if (!CGRectContainsRect(CGRectInset(bounds, -0.5, -0.5), moved)) continue;
+        shortest = distance;
+        *result = moved;
+        found = YES;
+    }
+    return found;
+}
+
+// Where the picture goes so the camera isn't over it: `bounds` when the
+// centered picture is already clear; otherwise the full-size picture slid
+// clear, or, when the screen has no room for that, the largest smaller
+// picture that can be. Pure geometry, in one coordinate space.
+static CGRect YTKACEFrameClearOfHole(CGRect bounds, CGRect hole, double aspect) {
+    if (CGRectIsNull(hole) || aspect <= 0.0 || CGRectIsEmpty(bounds)) return bounds;
+    // A point of room around the camera: right against its edge, rounding
+    // lets the picture creep a pixel under it.
+    hole = CGRectInset(hole, -1.0, -1.0);
+    CGFloat fullWidth = MIN(CGRectGetWidth(bounds), CGRectGetHeight(bounds) * aspect);
+    CGSize full = CGSizeMake(fullWidth, fullWidth / aspect);
+    CGRect centered = CGRectMake(CGRectGetMidX(bounds) - full.width / 2.0,
+                                 CGRectGetMidY(bounds) - full.height / 2.0, full.width, full.height);
+    if (!CGRectIntersectsRect(centered, hole)) return bounds;
+    for (int step = 0; step <= 70; step++) {
+        CGFloat scale = 1.0 - step * 0.01;
+        CGRect placed;
+        if (YTKACESlideClear(bounds, hole, CGSizeMake(full.width * scale, full.height * scale), &placed)) {
+            return placed;
+        }
+    }
+    return bounds;
+}
+
 // The frame to use instead of the one YouTube gives the video, or the same
 // frame when the video isn't covered.
 static CGRect YTKACENotchFrame(UIView *player, UIView *video, CGRect base) {
-    if (player == nil || !YTKACEFeatureEnabled(YTKACENotchSafeKey)) return base;
+    const BOOL notch = YTKACEFeatureEnabled(YTKACENotchSafeKey);
+    const BOOL camera = YTKACEAvoidsCameraHole();
+    if (player == nil || (!notch && !camera)) return base;
     UIWindow *window = player.window;
     if (window == nil || YTKACEUserZoomed || YTKACENotchBool(player, @"zoomToFill") ||
         !CGAffineTransformIsIdentity(video.transform)) {
         return base;
     }
     CGRect inWindow = [player convertRect:player.bounds toView:nil];
-    UIEdgeInsets safe = player.safeAreaInsets;
-    CGFloat side = MAX(safe.left, safe.right);
     double aspect = [objc_getAssociatedObject(player, &YTKACEAspectKey) doubleValue];
-    // Fullscreen landscape only: with a side panel open the player is narrower.
-    if (player.bounds.size.width <= player.bounds.size.height ||
-        !YTKACEFramesMatch(inWindow, window.bounds) ||
-        side <= 0.0 || aspect <= 0.0 || base.size.height <= 0.0) {
+    // Fullscreen only: with a side panel open the player is narrower.
+    if (!YTKACEFramesMatch(inWindow, window.bounds) || aspect <= 0.0 || base.size.height <= 0.0) {
         return base;
     }
     // YouTube zooms by growing this frame; only the normal, unzoomed frame
     // fills the player exactly.
     UIView *container = video.superview;
     if (container == nil || !YTKACEFramesMatch(base, container.bounds)) return base;
+    if (camera) {
+        // The Duo's camera, whichever way the phone is held: the picture moves
+        // clear of it.
+        CGRect hole = YTKACECameraHole(player);
+        if (!CGRectIsNull(hole)) {
+            hole = [container convertRect:hole fromView:player];
+            CGRect clear = YTKACEFrameClearOfHole(base, hole, aspect);
+            static CGRect logged;
+            if (!YTKACEFramesMatch(clear, logged)) {
+                logged = clear;
+                YTKACEDebugLog(@"notch", @"camera hole=%@ in %@ aspect=%.3f video=%@",
+                               NSStringFromCGRect(hole), NSStringFromCGRect(base), aspect,
+                               NSStringFromCGRect(clear));
+            }
+            return clear;
+        }
+    }
+    UIEdgeInsets safe = player.safeAreaInsets;
+    CGFloat side = MAX(safe.left, safe.right);
+    // The notch is beside the picture in landscape only.
+    if (!notch || player.bounds.size.width <= player.bounds.size.height || side <= 0.0) return base;
     CGFloat width = base.size.width - 2.0 * side + YTKACENotchSlack;
     CGFloat shown = MIN(base.size.width, aspect * base.size.height);
     if (shown <= width + 0.5) return base;
@@ -175,7 +303,7 @@ static void YTKACEApplyAmbientOff(UIView *player) {
 static void YTKACEPlayerLayout(UIView *receiver, SEL selector) {
     ((void (*)(id, SEL))OriginalPlayerLayout)(receiver, selector);
     YTKACEApplyAmbientOff(receiver);
-    if (YTKACEFeatureEnabled(YTKACENotchSafeKey) || YTKACEVideoSetFrameOriginals.count != 0) {
+    if (YTKACEFitsVideo() || YTKACEVideoSetFrameOriginals.count != 0) {
         YTKACERefitVideo(receiver);
     }
     YTKACEDuoPlayerLayout(receiver);
@@ -201,7 +329,7 @@ static void YTKACEStartUserZoom(void) {
 }
 
 static void YTKACEFreeZoomPinch(id receiver, SEL selector, id recognizer) {
-    if (YTKACEFeatureEnabled(YTKACENotchSafeKey)) YTKACEStartUserZoom();
+    if (YTKACEFitsVideo()) YTKACEStartUserZoom();
     ((void (*)(id, SEL, id))OriginalFreeZoomPinch)(receiver, selector, recognizer);
 }
 
@@ -216,12 +344,12 @@ static void YTKACEFreeZoomSnapLabel(id receiver, SEL selector, NSInteger state) 
 }
 
 static void YTKACEHAMPinchBegan(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACENotchSafeKey)) YTKACEStartUserZoom();
+    if (YTKACEFitsVideo()) YTKACEStartUserZoom();
     ((void (*)(id, SEL))OriginalHAMPinchBegan)(receiver, selector);
 }
 
 static void YTKACEAVPinchBegan(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACENotchSafeKey)) YTKACEStartUserZoom();
+    if (YTKACEFitsVideo()) YTKACEStartUserZoom();
     ((void (*)(id, SEL))OriginalAVPinchBegan)(receiver, selector);
 }
 

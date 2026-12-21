@@ -11,13 +11,21 @@ name: Build YTKACE + YTUHD + YouChooseQuality + DEMC
 #   Repos kann jeder eingeloggte GitHub-User laden). Artifacts gibt es nur für die
 #   Open-Source-.debs zwischen den Jobs.
 # - Der IPA-Link wird im Log maskiert, der Download läuft still (kein Redirect-Link im Log).
+#
+# Basis-IPA (Input "ipa"), zwei Varianten:
+# 1) Empfohlen: Tag eines PRIVATEN Draft-Releases in diesem Fork, an dem die
+#    entschlüsselte YouTube-IPA als Asset hängt. Angabe per Tag, Release-Titel
+#    oder Dateiname des Assets (z. B. "base-youtube" oder "YTKACE_21.50.4").
+#    Der Workflow holt sie mit dem Repo-Token, es gibt keinen öffentlichen Link.
+# 2) Direkter Download-Link (https://...), wird im Log maskiert.
 
 on:
   workflow_dispatch:
     inputs:
-      ipa_url:
-        description: "Direkter Link zur entschlüsselten YouTube-IPA (empfohlen 21.47.6, iOS 17+)"
+      ipa:
+        description: "Basis-IPA: Tag, Titel oder Asset-Name eines privaten Draft-Releases im Fork ODER direkter Link (empfohlen YouTube 21.50.4, iOS 17+)"
         required: true
+        default: "base-youtube"
         type: string
       enable_ytuhd:
         description: "YTUHD (2K/4K, inkl. YTVideoOverlay)"
@@ -186,8 +194,8 @@ jobs:
       - name: Mask IPA link in logs
         run: |
           # Wert direkt aus dem Event lesen, damit er nirgends im Klartext im Log steht
-          url="$(jq -r '.inputs.ipa_url // empty' "$GITHUB_EVENT_PATH")"
-          if [ -n "$url" ]; then echo "::add-mask::$url"; fi
+          src="$(jq -r '.inputs.ipa // empty' "$GITHUB_EVENT_PATH")"
+          case "$src" in http*) echo "::add-mask::$src" ;; esac
 
       - uses: actions/checkout@v6   # Repack-Skripte + YTKACE.bundle
 
@@ -203,12 +211,37 @@ jobs:
 
       - name: Download and validate IPA
         env:
-          IPA_URL: ${{ inputs.ipa_url }}
+          IPA_SRC: ${{ inputs.ipa }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          # still laden: wget/curl würden sonst den (Redirect-)Download-Link ins öffentliche Log schreiben
-          if ! curl -fsSL --retry 3 --retry-connrefused -o youtube.ipa "$IPA_URL" 2>/dev/null; then
-            echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
-            exit 1
+          if [[ "$IPA_SRC" == http* ]]; then
+            # still laden: wget/curl würden sonst den (Redirect-)Download-Link ins öffentliche Log schreiben
+            if ! curl -fsSL --retry 3 --retry-connrefused -o youtube.ipa "$IPA_SRC" 2>/dev/null; then
+              echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+              exit 1
+            fi
+          else
+            # Privater Draft-Release im Fork: Drafts haben kein echtes Tag, daher über die Liste suchen.
+            # Treffer über Tag, Release-Titel oder Asset-Dateinamen (Drafts haben oft noch kein Tag)
+            sel="select(.tag_name==\$s or .name==\$s or any(.assets[]; .name==\$s))"
+            gh api "repos/$REPO/releases?per_page=100" > releases.json
+            asset_id="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel | .assets[] | select(.name|endswith(\".ipa\"))][0].id // empty" releases.json)"
+            if [ -z "$asset_id" ]; then
+              echo "::error::Kein Release mit Tag/Titel/Asset '$IPA_SRC' und .ipa-Asset gefunden."
+              exit 1
+            fi
+            draft="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel][0].draft" releases.json)"
+            rm -f releases.json
+            if [ "$draft" != "true" ]; then
+              echo "::warning::Release '$IPA_SRC' ist KEIN Draft, die Basis-IPA ist damit öffentlich!"
+            fi
+            # Asset-API mit Token; Redirect-Ziel wird nicht geloggt
+            if ! curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+                 -o youtube.ipa "https://api.github.com/repos/$REPO/releases/assets/$asset_id" 2>/dev/null; then
+              echo "::error::Download des Release-Assets fehlgeschlagen."
+              exit 1
+            fi
           fi
           echo "IPA geladen: $(du -h youtube.ipa | cut -f1)"
           file_type=$(file --mime-type -b youtube.ipa)
@@ -216,6 +249,14 @@ jobs:
             echo "::error::Keine gültige IPA. Erkannter Typ: $file_type"
             exit 1
           fi
+          base_version="$(python3 - <<'PY2'
+          import plistlib, zipfile
+          with zipfile.ZipFile('youtube.ipa') as z:
+              info = next(n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist'))
+              print(plistlib.loads(z.read(info))['CFBundleShortVersionString'])
+          PY2
+          )"
+          echo "Basis: YouTube $base_version"
 
       - name: Install cyan + ldid
         run: |
@@ -239,7 +280,10 @@ jobs:
           dpkg-deb -x ytkace.deb deb-root
           dylib="$(find deb-root -name 'YTKACE.dylib' | head -n 1)"
           test -n "$dylib"
+          # Safari-Erweiterung (OpenInYTKACE) braucht Xcode/macOS und wird hier ausgelassen.
           LDID=/usr/local/bin/ldid bash Scripts/sideload-repack.sh stage1.ipa "$dylib" final.ipa
+          # Upstream-Prüfung; nur Warnung, weil cyan für Zusatz-Tweaks ein Substrate-Framework mitbringen kann
+          bash Tools/verify-artifacts.sh "$dylib" final.ipa || echo "::warning::verify-artifacts.sh meldet Abweichungen (siehe oben)"
 
       - name: Set release names
         id: names
