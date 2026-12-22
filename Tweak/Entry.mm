@@ -57,6 +57,8 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallShortsLimitHooks();
     YTKACEInstallShortsStartupHooks();
     YTKACEInstallShortsPinchHooks();
+    YTKACEInstallShortsCommentsSwipeHooks();
+    YTKACEInstallPiPCaptionsHooks();
     YTKACEInstallShortsPiPHooks();
     YTKACEInstallProgressBarHooks();
     YTKACEInstallStreamingHooks();

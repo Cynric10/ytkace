@@ -7,8 +7,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// Our own take on YTABConfig: YouTube reads its A/B tests through BOOL getters
-// on three config objects. A flag the user changed gets a getter that returns
+// Experiment flags: YouTube reads its A/B tests through BOOL getters on three
+// config objects. A flag the user changed gets a getter that returns
 // their value; everything else is left alone. Flags YTKACE already hooks are
 // locked so an override can't undo a YTKACE feature.
 

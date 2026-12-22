@@ -278,7 +278,7 @@ static BOOL YTKACEPiPBool(id object, NSString *name) {
 
 double YTKACECurrentPlaybackRate(void);
 
-// YouTube's own PiP, like YouPiP: instant, and keeps speed, audio track
+// YouTube's own PiP: instant, and keeps speed, audio track
 // and quality because it's the same playback.
 - (BOOL)startNativePiP {
     id local = YTKACEPiPIvar([self activeYouTubePlayer], "_playbackController");
